@@ -562,6 +562,140 @@ export enum ErrorCode {
   SIMULATION_FAILED = 'SIMULATION_FAILED',
 }
 
+// ─── Compliance Report Types (Issue #202) ───────────────────────────────────
+
+/** The four regulatory report categories supported by the compliance registry. */
+export enum ComplianceReportType {
+  KYC_VERIFICATIONS = 'KYC_VERIFICATIONS',
+  TRANSFER_ACTIVITY = 'TRANSFER_ACTIVITY',
+  BLACKLIST_CHANGES = 'BLACKLIST_CHANGES',
+  SUSPICIOUS_ACTIVITY = 'SUSPICIOUS_ACTIVITY',
+}
+
+/** A single KYC verification event captured in a compliance report. */
+export interface KYCVerificationRecord {
+  /** Stellar address of the user whose KYC status was updated. */
+  userAddress: string;
+  /** Previous KYC status before the update (null for first-time verifications). */
+  previousStatus: KYCStatus | null;
+  /** New KYC status after the update. */
+  newStatus: KYCStatus;
+  /** Admin address that performed the update. */
+  adminAddress: string;
+  /** ISO-8601 timestamp of the update. */
+  timestamp: Date;
+  /** Transaction hash on-chain. */
+  txHash: string;
+}
+
+/** A single transfer event captured in a compliance report. */
+export interface TransferActivityRecord {
+  /** Sender's Stellar address. */
+  fromAddress: string;
+  /** Recipient's Stellar address. */
+  toAddress: string;
+  /** Transfer amount as a string (preserves i128 precision). */
+  amount: string;
+  /** Token contract address. */
+  tokenAddress: string;
+  /** Whether the transfer passed all compliance checks. */
+  complianceResult: boolean;
+  /** ISO-8601 timestamp of the transfer. */
+  timestamp: Date;
+  /** Transaction hash on-chain. */
+  txHash: string;
+}
+
+/** A single blacklist add/remove event captured in a compliance report. */
+export interface BlacklistChangeRecord {
+  /** The address that was added to or removed from the blacklist. */
+  targetAddress: string;
+  /** Type of change: 'added' or 'removed'. */
+  action: 'added' | 'removed';
+  /** Human-readable reason provided by the admin (present only for additions). */
+  reason: string | null;
+  /** Admin address that performed the change. */
+  adminAddress: string;
+  /** ISO-8601 timestamp of the change. */
+  timestamp: Date;
+  /** Transaction hash on-chain. */
+  txHash: string;
+}
+
+/** A suspicious activity record flagged during compliance monitoring. */
+export interface SuspiciousActivityRecord {
+  /** Stellar address associated with the suspicious activity. */
+  userAddress: string;
+  /** Short identifier for the flag type (e.g. 'HIGH_RISK_TRANSFER', 'AML_FLAG'). */
+  flagType: string;
+  /** Detailed description of what triggered the flag. */
+  description: string;
+  /** Risk severity: 1 (low) – 5 (critical). */
+  severity: 1 | 2 | 3 | 4 | 5;
+  /** Admin or system address that raised the flag. */
+  reportedBy: string;
+  /** ISO-8601 timestamp when the activity was flagged. */
+  timestamp: Date;
+  /** Transaction hash on-chain (if applicable). */
+  txHash: string;
+}
+
+/** Union type of all possible report record variants. */
+export type ComplianceReportRecord =
+  | KYCVerificationRecord
+  | TransferActivityRecord
+  | BlacklistChangeRecord
+  | SuspiciousActivityRecord;
+
+/**
+ * A paginated compliance report returned by `generateComplianceReport`.
+ * The generic parameter `T` is one of the four record types.
+ */
+export interface ComplianceReport<T extends ComplianceReportRecord = ComplianceReportRecord> {
+  /** The report type that was requested. */
+  reportType: ComplianceReportType;
+  /** Inclusive start of the reporting window (UTC). */
+  startDate: Date;
+  /** Inclusive end of the reporting window (UTC). */
+  endDate: Date;
+  /** UTC timestamp when the report was generated. */
+  generatedAt: Date;
+  /** Records for this page. */
+  records: T[];
+  /** Total number of matching records across all pages (may be an estimate for large sets). */
+  totalCount: number;
+  /** Cursor to pass to the next request; `undefined` when there are no further pages. */
+  nextCursor?: string;
+  /** Whether additional pages are available. */
+  hasMore: boolean;
+}
+
+/** Options controlling report generation and pagination. */
+export interface ComplianceReportOptions {
+  /**
+   * Maximum records to return per page.
+   * Defaults to `DEFAULT_PAGINATION_LIMIT` (50).
+   */
+  limit?: number;
+  /**
+   * Opaque cursor returned by a previous call to resume pagination.
+   * Omit or pass `undefined` to start from the beginning.
+   */
+  cursor?: string;
+  /**
+   * Filter to a specific jurisdiction code (e.g. `'US'`, `'EU'`).
+   * Only records involving addresses registered in this jurisdiction are included.
+   */
+  jurisdiction?: string;
+  /**
+   * Filter to a specific Stellar address.
+   * Narrows the report to records where this address is the subject.
+   */
+  address?: string;
+}
+
+// ─── End Compliance Report Types ────────────────────────────────────────────
+
 // Utility Types
 export interface PaginatedResult<T> {
   data: T[];

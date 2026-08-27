@@ -16,9 +16,19 @@ import {
   ComplianceOptions, 
   TransactionOptions, 
   RWASDKConfig, 
-  RWASDKError
+  RWASDKError,
+  ComplianceReportType,
+  ComplianceReport,
+  ComplianceReportOptions,
+  ComplianceReportRecord,
+  KYCVerificationRecord,
+  TransferActivityRecord,
+  BlacklistChangeRecord,
+  SuspiciousActivityRecord,
+  AuditLogEntry,
+  ErrorCode,
 } from './types';
-import { RWASDKError as RWASDKErrorClass, contractErrorToCode, TimeoutError, InsufficientBalanceError, UnauthorizedError, ContractError } from './errors';
+import { RWASDKError as RWASDKErrorClass, contractErrorToCode, TimeoutError, InsufficientBalanceError, UnauthorizedError, ContractError, InvalidParametersError } from './errors';
 import { DEFAULT_FEE_RATE, DEFAULT_TIMEOUT_SECONDS, DEFAULT_PAGINATION_LIMIT } from './constants';
 import { createLogger, Logger } from './logger';
 import { validateAddress, validateAmount, validateNonEmptyString, validatePositiveInteger, validateServerUrl, validateBoolean, validateRange } from './validation';
@@ -559,6 +569,410 @@ export class ComplianceClient {
   }> {
     return this.getAuditTrail({ ...options, target });
   }
+
+  // ─── Compliance Report Generation (Issue #202) ────────────────────────────
+
+  /**
+   * Generate a paginated compliance report for the given type and date range.
+   *
+   * The method queries the on-chain audit trail, filters events by type and
+   * the requested date window, maps them to strongly-typed record structs, and
+   * returns a single page together with pagination metadata.
+   *
+   * @param type       The category of events to include in the report.
+   * @param startDate  Inclusive start of the reporting window.
+   * @param endDate    Inclusive end of the reporting window (must be >= startDate).
+   * @param options    Optional pagination / filter parameters.
+   *
+   * @throws InvalidParametersError  when dates are invalid or end < start.
+   *
+   * @example
+   * ```ts
+   * const report = await client.generateComplianceReport(
+   *   ComplianceReportType.KYC_VERIFICATIONS,
+   *   new Date('2025-01-01'),
+   *   new Date('2025-03-31'),
+   *   { limit: 100 }
+   * );
+   * console.log(report.records.length, report.hasMore);
+   * ```
+   */
+  async generateComplianceReport<T extends ComplianceReportRecord>(
+    type: ComplianceReportType,
+    startDate: Date,
+    endDate: Date,
+    options: ComplianceReportOptions = {}
+  ): Promise<ComplianceReport<T>> {
+    // ── Input validation ──────────────────────────────────────────────────
+    if (!(startDate instanceof Date) || isNaN(startDate.getTime())) {
+      throw new InvalidParametersError('startDate must be a valid Date');
+    }
+    if (!(endDate instanceof Date) || isNaN(endDate.getTime())) {
+      throw new InvalidParametersError('endDate must be a valid Date');
+    }
+    if (endDate < startDate) {
+      throw new InvalidParametersError('endDate must be greater than or equal to startDate');
+    }
+    if (options.limit !== undefined) {
+      validatePositiveInteger(options.limit, 'options.limit');
+    }
+
+    const limit = options.limit ?? DEFAULT_PAGINATION_LIMIT;
+    const generatedAt = new Date();
+
+    this.logger.info('Generating compliance report', {
+      type,
+      startDate: startDate.toISOString(),
+      endDate: endDate.toISOString(),
+      limit,
+      cursor: options.cursor,
+    });
+
+    try {
+      // Map ComplianceReportType to the event type strings used by the audit trail.
+      const eventTypes = this.reportTypeToEventTypes(type);
+
+      // Fetch audit trail entries for the relevant event types and date window.
+      const auditResult = await this.getAuditTrail({
+        limit: limit + 1, // fetch one extra to detect hasMore
+        cursor: options.cursor,
+        eventTypes,
+        fromTimestamp: startDate,
+        toTimestamp: endDate,
+      });
+
+      const hasMore = auditResult.entries.length > limit;
+      const pageEntries = hasMore ? auditResult.entries.slice(0, limit) : auditResult.entries;
+
+      // Apply optional address / jurisdiction filters.
+      const filtered = pageEntries.filter((entry) => {
+        if (options.address) {
+          const target = entry.target?.toString();
+          const admin = entry.admin?.toString();
+          if (target !== options.address && admin !== options.address) {
+            return false;
+          }
+        }
+        if (options.jurisdiction) {
+          const jurisdiction: string | undefined = entry.details?.jurisdiction;
+          if (jurisdiction && jurisdiction !== options.jurisdiction) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      // Convert audit entries into strongly-typed report records.
+      const records = filtered.map((entry) =>
+        this.auditEntryToReportRecord(type, entry)
+      ) as T[];
+
+      // Build next cursor from the last entry's id when there are more pages.
+      const nextCursor: string | undefined =
+        hasMore && pageEntries.length > 0
+          ? pageEntries[pageEntries.length - 1].id
+          : auditResult.nextCursor;
+
+      const report: ComplianceReport<T> = {
+        reportType: type,
+        startDate,
+        endDate,
+        generatedAt,
+        records,
+        totalCount: records.length, // exact count for the current page; full count unavailable without extra query
+        nextCursor,
+        hasMore,
+      };
+
+      this.logger.info('Compliance report generated', {
+        type,
+        recordCount: records.length,
+        hasMore,
+      });
+
+      return report;
+    } catch (error) {
+      throw this.handleError(error);
+    }
+  }
+
+  /**
+   * Export a compliance report to a CSV-formatted string.
+   *
+   * Each record type produces its own column set.  The first row is always a
+   * header row.  Values are escaped so that embedded commas and double-quotes
+   * do not break consumers.
+   *
+   * @param report  A report previously returned by `generateComplianceReport`.
+   * @returns       A UTF-8 CSV string ready for writing to a file or download.
+   *
+   * @example
+   * ```ts
+   * const csv = client.exportComplianceReportToCSV(report);
+   * fs.writeFileSync('kyc-report.csv', csv, 'utf8');
+   * ```
+   */
+  exportComplianceReportToCSV(report: ComplianceReport): string {
+    const { reportType, records } = report;
+
+    if (records.length === 0) {
+      // Return metadata header + empty body so the file is still valid CSV.
+      return this.buildCSVMetaHeader(report) + '\n' + this.getCSVColumnHeader(reportType) + '\n';
+    }
+
+    const rows: string[] = [
+      this.buildCSVMetaHeader(report),
+      '', // blank separator between meta and data
+      this.getCSVColumnHeader(reportType),
+    ];
+
+    for (const record of records) {
+      rows.push(this.recordToCSVRow(reportType, record));
+    }
+
+    return rows.join('\n') + '\n';
+  }
+
+  /**
+   * Convenience helper to iterate over **all** pages of a compliance report and
+   * return the complete record set.
+   *
+   * ⚠️ Use with caution on large date ranges — it will make multiple sequential
+   * network calls until no further pages remain.
+   *
+   * @param type      The category of events to include in the report.
+   * @param startDate Inclusive start of the reporting window.
+   * @param endDate   Inclusive end of the reporting window.
+   * @param options   Optional filter parameters (the `cursor` field is managed internally).
+   *
+   * @returns A single `ComplianceReport` containing all records across all pages,
+   *          with `hasMore` always `false`.
+   */
+  async getAllComplianceReportPages<T extends ComplianceReportRecord>(
+    type: ComplianceReportType,
+    startDate: Date,
+    endDate: Date,
+    options: Omit<ComplianceReportOptions, 'cursor'> = {}
+  ): Promise<ComplianceReport<T>> {
+    const allRecords: T[] = [];
+    let cursor: string | undefined;
+    let lastReport: ComplianceReport<T> | undefined;
+
+    do {
+      const page = await this.generateComplianceReport<T>(type, startDate, endDate, {
+        ...options,
+        cursor,
+      });
+      allRecords.push(...page.records);
+      cursor = page.nextCursor;
+      lastReport = page;
+    } while (lastReport.hasMore && cursor !== undefined);
+
+    return {
+      reportType: type,
+      startDate,
+      endDate,
+      generatedAt: lastReport!.generatedAt,
+      records: allRecords,
+      totalCount: allRecords.length,
+      hasMore: false,
+      nextCursor: undefined,
+    };
+  }
+
+  // ─── Private helpers for report generation ────────────────────────────────
+
+  /**
+   * Map a `ComplianceReportType` to the audit-trail event-type strings it covers.
+   */
+  private reportTypeToEventTypes(type: ComplianceReportType): string[] {
+    switch (type) {
+      case ComplianceReportType.KYC_VERIFICATIONS:
+        return ['kyc_updated'];
+      case ComplianceReportType.TRANSFER_ACTIVITY:
+        return ['compliance_check', 'outbound_compliance_check', 'transfer_limit_check'];
+      case ComplianceReportType.BLACKLIST_CHANGES:
+        return ['blacklisted', 'unblacklisted'];
+      case ComplianceReportType.SUSPICIOUS_ACTIVITY:
+        return ['aml_flag', 'suspicious_activity', 'risk_escalation'];
+      default:
+        // Exhaustive safety net — TypeScript prevents reaching here at compile time.
+        throw new InvalidParametersError(`Unknown report type: ${String(type)}`);
+    }
+  }
+
+  /**
+   * Convert a single `AuditLogEntry` to the appropriate strongly-typed record.
+   */
+  private auditEntryToReportRecord(
+    type: ComplianceReportType,
+    entry: AuditLogEntry
+  ): ComplianceReportRecord {
+    switch (type) {
+      case ComplianceReportType.KYC_VERIFICATIONS: {
+        const record: KYCVerificationRecord = {
+          userAddress: entry.target?.toString() ?? '',
+          previousStatus: (entry.details?.previousStatus as KYCStatus) ?? null,
+          newStatus: (entry.details?.newStatus as KYCStatus) ?? entry.details?.kycStatus,
+          adminAddress: entry.admin?.toString() ?? '',
+          timestamp: entry.timestamp,
+          txHash: entry.txHash,
+        };
+        return record;
+      }
+
+      case ComplianceReportType.TRANSFER_ACTIVITY: {
+        const record: TransferActivityRecord = {
+          fromAddress: entry.details?.from ?? entry.admin?.toString() ?? '',
+          toAddress: entry.details?.to ?? entry.target?.toString() ?? '',
+          amount: String(entry.details?.amount ?? '0'),
+          tokenAddress: String(entry.details?.tokenAddress ?? ''),
+          complianceResult: Boolean(entry.details?.result ?? entry.details?.passed ?? true),
+          timestamp: entry.timestamp,
+          txHash: entry.txHash,
+        };
+        return record;
+      }
+
+      case ComplianceReportType.BLACKLIST_CHANGES: {
+        const action: 'added' | 'removed' =
+          entry.eventType === 'blacklisted' ? 'added' : 'removed';
+        const record: BlacklistChangeRecord = {
+          targetAddress: entry.target?.toString() ?? '',
+          action,
+          reason: action === 'added' ? (entry.details?.reason ?? null) : null,
+          adminAddress: entry.admin?.toString() ?? '',
+          timestamp: entry.timestamp,
+          txHash: entry.txHash,
+        };
+        return record;
+      }
+
+      case ComplianceReportType.SUSPICIOUS_ACTIVITY: {
+        const record: SuspiciousActivityRecord = {
+          userAddress: entry.target?.toString() ?? '',
+          flagType: String(entry.details?.flagType ?? entry.eventType ?? 'UNKNOWN'),
+          description: String(entry.details?.description ?? ''),
+          severity: (entry.details?.severity as 1 | 2 | 3 | 4 | 5) ?? 3,
+          reportedBy: entry.admin?.toString() ?? '',
+          timestamp: entry.timestamp,
+          txHash: entry.txHash,
+        };
+        return record;
+      }
+
+      default:
+        throw new InvalidParametersError(`Unknown report type: ${String(type)}`);
+    }
+  }
+
+  /**
+   * Return the CSV column-header row for the given report type.
+   */
+  private getCSVColumnHeader(type: ComplianceReportType): string {
+    switch (type) {
+      case ComplianceReportType.KYC_VERIFICATIONS:
+        return 'userAddress,adminAddress,verificationLevel,isVerified,isAccredited,riskScore,jurisdiction,expiryDate,timestamp,txHash';
+      case ComplianceReportType.TRANSFER_ACTIVITY:
+        return 'fromAddress,toAddress,amount,tokenAddress,complianceResult,timestamp,txHash';
+      case ComplianceReportType.BLACKLIST_CHANGES:
+        return 'targetAddress,action,reason,adminAddress,timestamp,txHash';
+      case ComplianceReportType.SUSPICIOUS_ACTIVITY:
+        return 'userAddress,flagType,severity,description,reportedBy,timestamp,txHash';
+      default:
+        return '';
+    }
+  }
+
+  /**
+   * Serialize a single record to a CSV row string matching the column order
+   * returned by `getCSVColumnHeader`.
+   */
+  private recordToCSVRow(type: ComplianceReportType, record: ComplianceReportRecord): string {
+    const esc = (v: unknown): string => {
+      const s = v === null || v === undefined ? '' : String(v);
+      // Wrap in double-quotes if the value contains commas, quotes, or newlines.
+      if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+        return `"${s.replace(/"/g, '""')}"`;
+      }
+      return s;
+    };
+
+    switch (type) {
+      case ComplianceReportType.KYC_VERIFICATIONS: {
+        const r = record as KYCVerificationRecord;
+        const ns = r.newStatus;
+        return [
+          esc(r.userAddress),
+          esc(r.adminAddress),
+          esc(ns?.verificationLevel ?? ''),
+          esc(ns?.isVerified ?? ''),
+          esc(ns?.isAccredited ?? ''),
+          esc(ns?.riskScore ?? ''),
+          esc(ns?.jurisdiction ?? ''),
+          esc(ns?.expiryDate instanceof Date ? ns.expiryDate.toISOString() : ''),
+          esc(r.timestamp instanceof Date ? r.timestamp.toISOString() : ''),
+          esc(r.txHash),
+        ].join(',');
+      }
+
+      case ComplianceReportType.TRANSFER_ACTIVITY: {
+        const r = record as TransferActivityRecord;
+        return [
+          esc(r.fromAddress),
+          esc(r.toAddress),
+          esc(r.amount),
+          esc(r.tokenAddress),
+          esc(r.complianceResult),
+          esc(r.timestamp instanceof Date ? r.timestamp.toISOString() : ''),
+          esc(r.txHash),
+        ].join(',');
+      }
+
+      case ComplianceReportType.BLACKLIST_CHANGES: {
+        const r = record as BlacklistChangeRecord;
+        return [
+          esc(r.targetAddress),
+          esc(r.action),
+          esc(r.reason),
+          esc(r.adminAddress),
+          esc(r.timestamp instanceof Date ? r.timestamp.toISOString() : ''),
+          esc(r.txHash),
+        ].join(',');
+      }
+
+      case ComplianceReportType.SUSPICIOUS_ACTIVITY: {
+        const r = record as SuspiciousActivityRecord;
+        return [
+          esc(r.userAddress),
+          esc(r.flagType),
+          esc(r.severity),
+          esc(r.description),
+          esc(r.reportedBy),
+          esc(r.timestamp instanceof Date ? r.timestamp.toISOString() : ''),
+          esc(r.txHash),
+        ].join(',');
+      }
+
+      default:
+        return '';
+    }
+  }
+
+  /**
+   * Build a two-line metadata header included at the top of every CSV export.
+   * Format:
+   *   # Compliance Report: <TYPE>, <startDate> – <endDate>, Generated: <now>
+   */
+  private buildCSVMetaHeader(report: ComplianceReport): string {
+    return (
+      `# Compliance Report: ${report.reportType}` +
+      `, ${report.startDate.toISOString()} - ${report.endDate.toISOString()}` +
+      `, Generated: ${report.generatedAt.toISOString()}`
+    );
+  }
+
+  // ─── End Compliance Report Generation ────────────────────────────────────
 
   private convertKYCStatusToScVal(kycStatus: KYCStatus): xdr.ScVal {
     throw new RWASDKErrorClass(ErrorCode.CONTRACT_ERROR, 'convertKYCStatusToScVal not implemented');
